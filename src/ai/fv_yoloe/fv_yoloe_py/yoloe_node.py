@@ -511,8 +511,14 @@ class FvYoloeNode(Node):
         h, w = img_bgr.shape[:2]
         combined_mask = np.zeros((h, w), dtype=np.uint8)
         if result.masks is not None and len(result.masks) > 0:
-            for i, mask_data in enumerate(result.masks.data):
-                m = mask_data.cpu().numpy()
+            # Detections come most confident first. Paint them last to first,
+            # so that where masks overlap the pixel goes to the most confident
+            # one. Painted first to last, a weak detection lying over a strong
+            # one (the same thing found twice, or named as another class) took
+            # its pixels: fv_3d_detector was then left with too few points for
+            # the strong detection and dropped it, or reported the weak one.
+            for i in reversed(range(len(result.masks.data))):
+                m = result.masks.data[i].cpu().numpy()
                 if m.shape != (h, w):
                     m = cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST)
                 combined_mask[m > 0.5] = i + 1  # instance ID (1-based)
