@@ -370,7 +370,12 @@ class FvYoloeNode(Node):
                 return
 
             pe = prompt_pes[0] if len(prompt_pes) == 1 else torch.cat(prompt_pes, dim=1)
-            self._model.set_classes(class_names, pe)
+            # YOLOE.set_classes does nothing when the names are the ones the model
+            # already has (it takes the names to decide the embeddings, as with a
+            # text prompt). Visual examples can change under the same names - an
+            # example replaced by another keeps the label and the count - and would
+            # be ignored until the node restarts. Set them on the model itself.
+            self._model.model.set_classes(class_names, pe)
             self._model.predictor = None
             self._current_classes = list(dict.fromkeys(class_aliases.get(name, name) for name in class_names))
             self._class_aliases = class_aliases
