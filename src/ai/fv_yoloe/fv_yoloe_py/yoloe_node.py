@@ -523,6 +523,15 @@ class FvYoloeNode(Node):
                     m = cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST)
                 combined_mask[m > 0.5] = i + 1  # instance ID (1-based)
         mask_msg = self._cv2_to_imgmsg(combined_mask, "mono8", header)
+        # The detections go out before the mask. fv_3d_detector reads a mask,
+        # when it arrives, with the detections it received last, and a mask's
+        # instance ids follow the order of its own frame's detections (most
+        # confident first). Sent after the mask, every mask was read with the
+        # detections of the frame before: wherever the order had changed
+        # between the two frames - it does among weakly rated detections - an
+        # id named another thing's pixels, none of them inside the detection's
+        # box, and the detection was dropped for having no points.
+        self._publish_fv_detections(header, result)
         self.mask_pub.publish(mask_msg)
 
         # Stats
@@ -563,27 +572,6 @@ class FvYoloeNode(Node):
         })
         self.detections_pub.publish(det_msg)
 
-        # Publish fv_msgs/DetectionArray for fv_3d_detector compatibility
-        if self.detections_fv_pub is not None and result.boxes is not None:
-            from geometry_msgs.msg import Point32
-            det_arr = DetectionArray()
-            det_arr.header = header
-            for i, box in enumerate(result.boxes):
-                d = Detection2D()
-                d.header = header
-                d.id = i
-                d.class_id = int(box.cls[0])
-                raw_label = result.names.get(d.class_id, str(d.class_id))
-                d.label = self._class_aliases.get(raw_label, raw_label)
-                d.conf_fused = float(box.conf[0])
-                d.conf_object = float(box.conf[0])
-                x1, y1, x2, y2 = box.xyxy[0].tolist()
-                d.bbox_min = Point32(x=float(x1), y=float(y1), z=0.0)
-                d.bbox_max = Point32(x=float(x2), y=float(y2), z=0.0)
-                d.mask_instance_id = i + 1
-                det_arr.detections.append(d)
-            self.detections_fv_pub.publish(det_arr)
-
         if self._frame_counter % self.log_every_n_frames == 0:
             self._proc_ms_acc = 0.0
             self._frame_counter = 0
@@ -591,6 +579,31 @@ class FvYoloeNode(Node):
                 f"avg={avg_ms:.1f}ms ({1000/avg_ms:.1f}fps) "
                 f"detections={n_det} classes={self._current_classes}"
             )
+
+    def _publish_fv_detections(self, header, result) -> None:
+        """Publish the frame's detections as fv_msgs/DetectionArray (what
+        fv_3d_detector reads the frame's mask with): mask_instance_id is the
+        value the detection's pixels have in the mask."""
+        if self.detections_fv_pub is None or result.boxes is None:
+            return
+        from geometry_msgs.msg import Point32
+        det_arr = DetectionArray()
+        det_arr.header = header
+        for i, box in enumerate(result.boxes):
+            d = Detection2D()
+            d.header = header
+            d.id = i
+            d.class_id = int(box.cls[0])
+            raw_label = result.names.get(d.class_id, str(d.class_id))
+            d.label = self._class_aliases.get(raw_label, raw_label)
+            d.conf_fused = float(box.conf[0])
+            d.conf_object = float(box.conf[0])
+            x1, y1, x2, y2 = box.xyxy[0].tolist()
+            d.bbox_min = Point32(x=float(x1), y=float(y1), z=0.0)
+            d.bbox_max = Point32(x=float(x2), y=float(y2), z=0.0)
+            d.mask_instance_id = i + 1
+            det_arr.detections.append(d)
+        self.detections_fv_pub.publish(det_arr)
 
     def _publish_passthrough(self, msg: Image, img_bgr: np.ndarray, start: float) -> None:
         """Publish camera image plus empty detection products when no prompt is active."""
@@ -604,6 +617,12 @@ class FvYoloeNode(Node):
         comp_msg.format = "jpeg"
         comp_msg.data = jpeg_data.tobytes()
         self.overlay_compressed_pub.publish(comp_msg)
+
+        # no detections, sent before the mask like a frame's own (see above)
+        if self.detections_fv_pub is not None:
+            det_arr = DetectionArray()
+            det_arr.header = header
+            self.detections_fv_pub.publish(det_arr)
 
         h, w = img_bgr.shape[:2]
         mask_msg = self._cv2_to_imgmsg(np.zeros((h, w), dtype=np.uint8), "mono8", header)
@@ -626,11 +645,6 @@ class FvYoloeNode(Node):
             }
         })
         self.detections_pub.publish(det_msg)
-
-        if self.detections_fv_pub is not None:
-            det_arr = DetectionArray()
-            det_arr.header = header
-            self.detections_fv_pub.publish(det_arr)
 
     # --- Image conversion (no cv_bridge) ---
     def _imgmsg_to_bgr(self, msg: Image) -> np.ndarray:
