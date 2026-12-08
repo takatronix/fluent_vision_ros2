@@ -27,6 +27,52 @@ except ImportError:
     _HAS_FV_MSGS = False
 
 
+def outline_mask(polygon, width: int, height: int) -> Optional[np.ndarray]:
+    """The pixels inside polygon ([[x, y], ...] in pixels of a width x height
+    image) as a (height, width) uint8 array of 0 and 1. None when polygon is
+    not three points or more, or covers nothing of the image."""
+    try:
+        points = np.array([[float(x), float(y)] for x, y in polygon], dtype=np.float32)
+    except (TypeError, ValueError):
+        return None
+    if points.ndim != 2 or len(points) < 3 or width <= 0 or height <= 0:
+        return None
+    mask = np.zeros((int(height), int(width)), dtype=np.uint8)
+    cv2.fillPoly(mask, [np.round(points).astype(np.int32)], 1)
+    return mask if mask.any() else None
+
+
+def outline_predictor(base):
+    """base (a YOLOE visual prompt predictor) taking a prompt as an outline:
+    set_prompts({"masks": (N, H, W) of 0 and 1, "cls": [...]}).
+
+    ultralytics' own handling of masks fails on an image that needs no
+    resizing (its letterbox is given a 2-D array), and shrinks a mask to the
+    1/8 grid of the prompt by taking every eighth pixel, which drops what is
+    narrower than a cell. Here a mask is put through the letterbox the image
+    goes through, and a cell of the grid belongs to the part when any pixel
+    of the outline falls in it."""
+    import torch
+    import torch.nn.functional as F
+    from ultralytics.models.yolo.detect import DetectionPredictor
+
+    class OutlinePredictor(base):
+        def _process_single_image(self, dst_shape, src_shape, category, bboxes=None, masks=None):
+            if masks is None or (bboxes is not None and len(bboxes)):
+                return super()._process_single_image(dst_shape, src_shape, category, bboxes, masks)
+            boxed = []
+            for mask in masks:
+                # as an image of three channels, the letterbox pads with 114
+                image = np.repeat((np.asarray(mask) > 0).astype(np.uint8)[..., None], 3, axis=2)
+                fitted = DetectionPredictor.pre_transform(self, [image])[0][..., 0]
+                boxed.append(np.where(fitted == 1, 1.0, 0.0).astype(np.float32))
+            cells = (int(dst_shape[0] / 8), int(dst_shape[1] / 8))
+            visuals = F.adaptive_max_pool2d(torch.from_numpy(np.stack(boxed)).unsqueeze(1), cells)
+            return visuals.squeeze(1)
+
+    return OutlinePredictor
+
+
 class FvYoloeNode(Node):
     def __init__(self) -> None:
         super().__init__("fv_yoloe")
@@ -259,8 +305,26 @@ class FvYoloeNode(Node):
                 skipped += 1
                 continue
 
+            # An example with a polygon (the part's outline, [[x, y], ...] in
+            # pixels of its image) is given as that outline: the floor inside
+            # the box but outside the part is left out of the prompt.
+            polygon = candidate.get("polygon")
+            mask = None
+            if polygon:
+                shape = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
+                mask = None if shape is None else outline_mask(polygon, shape.shape[1], shape.shape[0])
+                if mask is None:
+                    skipped += 1
+                    self.get_logger().warning(
+                        f"Visual prompt example skipped for {label}: its polygon is not an outline in its image"
+                    )
+                    continue
+
             try:
-                predictor.set_prompts({"bboxes": [bbox], "cls": [0]})
+                if mask is not None:
+                    predictor.set_prompts({"masks": mask[None], "cls": [0]})
+                else:
+                    predictor.set_prompts({"bboxes": [bbox], "cls": [0]})
                 predictor.setup_model(model=self._model.model, verbose=False)
                 visual_pe = predictor.get_vpe(image_path)
                 if visual_pe is None:
@@ -271,6 +335,7 @@ class FvYoloeNode(Node):
                     "id": str(candidate.get("id") or ""),
                     "image": image_path,
                     "bbox": bbox,
+                    "outline": 0 if mask is None else len(polygon),
                 })
             except Exception as e:
                 skipped += 1
@@ -329,7 +394,9 @@ class FvYoloeNode(Node):
                 class_names.extend(text_names)
 
             task = str(getattr(self._model, "task", "") or getattr(self._model.model, "task", ""))
-            predictor_cls = YOLOEVPSegPredictor if task == "segment" else YOLOEVPDetectPredictor
+            predictor_cls = outline_predictor(
+                YOLOEVPSegPredictor if task == "segment" else YOLOEVPDetectPredictor
+            )
             predictor = predictor_cls(
                 overrides={
                     "task": task or self._model.model.task,
@@ -388,7 +455,7 @@ class FvYoloeNode(Node):
             for item in used_visual:
                 self.get_logger().debug(
                     f"YOLOE visual example: label={item['label']} id={item['id']} "
-                    f"image={item['image']} bbox={item['bbox']}"
+                    f"image={item['image']} bbox={item['bbox']} outline_points={item['outline']}"
                 )
         except Exception as e:
             self.get_logger().error(f"Failed to set YOLOE visual/mixed prompt: {e}")
