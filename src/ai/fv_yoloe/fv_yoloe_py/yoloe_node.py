@@ -27,6 +27,52 @@ except ImportError:
     _HAS_FV_MSGS = False
 
 
+def outline_mask(polygon, width: int, height: int) -> Optional[np.ndarray]:
+    """The pixels inside polygon ([[x, y], ...] in pixels of a width x height
+    image) as a (height, width) uint8 array of 0 and 1. None when polygon is
+    not three points or more, or covers nothing of the image."""
+    try:
+        points = np.array([[float(x), float(y)] for x, y in polygon], dtype=np.float32)
+    except (TypeError, ValueError):
+        return None
+    if points.ndim != 2 or len(points) < 3 or width <= 0 or height <= 0:
+        return None
+    mask = np.zeros((int(height), int(width)), dtype=np.uint8)
+    cv2.fillPoly(mask, [np.round(points).astype(np.int32)], 1)
+    return mask if mask.any() else None
+
+
+def outline_predictor(base):
+    """base (a YOLOE visual prompt predictor) taking a prompt as an outline:
+    set_prompts({"masks": (N, H, W) of 0 and 1, "cls": [...]}).
+
+    ultralytics' own handling of masks fails on an image that needs no
+    resizing (its letterbox is given a 2-D array), and shrinks a mask to the
+    1/8 grid of the prompt by taking every eighth pixel, which drops what is
+    narrower than a cell. Here a mask is put through the letterbox the image
+    goes through, and a cell of the grid belongs to the part when any pixel
+    of the outline falls in it."""
+    import torch
+    import torch.nn.functional as F
+    from ultralytics.models.yolo.detect import DetectionPredictor
+
+    class OutlinePredictor(base):
+        def _process_single_image(self, dst_shape, src_shape, category, bboxes=None, masks=None):
+            if masks is None or (bboxes is not None and len(bboxes)):
+                return super()._process_single_image(dst_shape, src_shape, category, bboxes, masks)
+            boxed = []
+            for mask in masks:
+                # as an image of three channels, the letterbox pads with 114
+                image = np.repeat((np.asarray(mask) > 0).astype(np.uint8)[..., None], 3, axis=2)
+                fitted = DetectionPredictor.pre_transform(self, [image])[0][..., 0]
+                boxed.append(np.where(fitted == 1, 1.0, 0.0).astype(np.float32))
+            cells = (int(dst_shape[0] / 8), int(dst_shape[1] / 8))
+            visuals = F.adaptive_max_pool2d(torch.from_numpy(np.stack(boxed)).unsqueeze(1), cells)
+            return visuals.squeeze(1)
+
+    return OutlinePredictor
+
+
 class FvYoloeNode(Node):
     def __init__(self) -> None:
         super().__init__("fv_yoloe")
@@ -259,8 +305,26 @@ class FvYoloeNode(Node):
                 skipped += 1
                 continue
 
+            # An example with a polygon (the part's outline, [[x, y], ...] in
+            # pixels of its image) is given as that outline: the floor inside
+            # the box but outside the part is left out of the prompt.
+            polygon = candidate.get("polygon")
+            mask = None
+            if polygon:
+                shape = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
+                mask = None if shape is None else outline_mask(polygon, shape.shape[1], shape.shape[0])
+                if mask is None:
+                    skipped += 1
+                    self.get_logger().warning(
+                        f"Visual prompt example skipped for {label}: its polygon is not an outline in its image"
+                    )
+                    continue
+
             try:
-                predictor.set_prompts({"bboxes": [bbox], "cls": [0]})
+                if mask is not None:
+                    predictor.set_prompts({"masks": mask[None], "cls": [0]})
+                else:
+                    predictor.set_prompts({"bboxes": [bbox], "cls": [0]})
                 predictor.setup_model(model=self._model.model, verbose=False)
                 visual_pe = predictor.get_vpe(image_path)
                 if visual_pe is None:
@@ -271,6 +335,7 @@ class FvYoloeNode(Node):
                     "id": str(candidate.get("id") or ""),
                     "image": image_path,
                     "bbox": bbox,
+                    "outline": 0 if mask is None else len(polygon),
                 })
             except Exception as e:
                 skipped += 1
@@ -329,7 +394,9 @@ class FvYoloeNode(Node):
                 class_names.extend(text_names)
 
             task = str(getattr(self._model, "task", "") or getattr(self._model.model, "task", ""))
-            predictor_cls = YOLOEVPSegPredictor if task == "segment" else YOLOEVPDetectPredictor
+            predictor_cls = outline_predictor(
+                YOLOEVPSegPredictor if task == "segment" else YOLOEVPDetectPredictor
+            )
             predictor = predictor_cls(
                 overrides={
                     "task": task or self._model.model.task,
@@ -370,7 +437,12 @@ class FvYoloeNode(Node):
                 return
 
             pe = prompt_pes[0] if len(prompt_pes) == 1 else torch.cat(prompt_pes, dim=1)
-            self._model.set_classes(class_names, pe)
+            # YOLOE.set_classes does nothing when the names are the ones the model
+            # already has (it takes the names to decide the embeddings, as with a
+            # text prompt). Visual examples can change under the same names - an
+            # example replaced by another keeps the label and the count - and would
+            # be ignored until the node restarts. Set them on the model itself.
+            self._model.model.set_classes(class_names, pe)
             self._model.predictor = None
             self._current_classes = list(dict.fromkeys(class_aliases.get(name, name) for name in class_names))
             self._class_aliases = class_aliases
@@ -383,7 +455,7 @@ class FvYoloeNode(Node):
             for item in used_visual:
                 self.get_logger().debug(
                     f"YOLOE visual example: label={item['label']} id={item['id']} "
-                    f"image={item['image']} bbox={item['bbox']}"
+                    f"image={item['image']} bbox={item['bbox']} outline_points={item['outline']}"
                 )
         except Exception as e:
             self.get_logger().error(f"Failed to set YOLOE visual/mixed prompt: {e}")
@@ -511,12 +583,27 @@ class FvYoloeNode(Node):
         h, w = img_bgr.shape[:2]
         combined_mask = np.zeros((h, w), dtype=np.uint8)
         if result.masks is not None and len(result.masks) > 0:
-            for i, mask_data in enumerate(result.masks.data):
-                m = mask_data.cpu().numpy()
+            # Detections come most confident first. Paint them last to first,
+            # so that where masks overlap the pixel goes to the most confident
+            # one. Painted first to last, a weak detection lying over a strong
+            # one (the same thing found twice, or named as another class) took
+            # its pixels: fv_3d_detector was then left with too few points for
+            # the strong detection and dropped it, or reported the weak one.
+            for i in reversed(range(len(result.masks.data))):
+                m = result.masks.data[i].cpu().numpy()
                 if m.shape != (h, w):
                     m = cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST)
                 combined_mask[m > 0.5] = i + 1  # instance ID (1-based)
         mask_msg = self._cv2_to_imgmsg(combined_mask, "mono8", header)
+        # The detections go out before the mask. fv_3d_detector reads a mask,
+        # when it arrives, with the detections it received last, and a mask's
+        # instance ids follow the order of its own frame's detections (most
+        # confident first). Sent after the mask, every mask was read with the
+        # detections of the frame before: wherever the order had changed
+        # between the two frames - it does among weakly rated detections - an
+        # id named another thing's pixels, none of them inside the detection's
+        # box, and the detection was dropped for having no points.
+        self._publish_fv_detections(header, result)
         self.mask_pub.publish(mask_msg)
 
         # Stats
@@ -557,27 +644,6 @@ class FvYoloeNode(Node):
         })
         self.detections_pub.publish(det_msg)
 
-        # Publish fv_msgs/DetectionArray for fv_3d_detector compatibility
-        if self.detections_fv_pub is not None and result.boxes is not None:
-            from geometry_msgs.msg import Point32
-            det_arr = DetectionArray()
-            det_arr.header = header
-            for i, box in enumerate(result.boxes):
-                d = Detection2D()
-                d.header = header
-                d.id = i
-                d.class_id = int(box.cls[0])
-                raw_label = result.names.get(d.class_id, str(d.class_id))
-                d.label = self._class_aliases.get(raw_label, raw_label)
-                d.conf_fused = float(box.conf[0])
-                d.conf_object = float(box.conf[0])
-                x1, y1, x2, y2 = box.xyxy[0].tolist()
-                d.bbox_min = Point32(x=float(x1), y=float(y1), z=0.0)
-                d.bbox_max = Point32(x=float(x2), y=float(y2), z=0.0)
-                d.mask_instance_id = i + 1
-                det_arr.detections.append(d)
-            self.detections_fv_pub.publish(det_arr)
-
         if self._frame_counter % self.log_every_n_frames == 0:
             self._proc_ms_acc = 0.0
             self._frame_counter = 0
@@ -585,6 +651,31 @@ class FvYoloeNode(Node):
                 f"avg={avg_ms:.1f}ms ({1000/avg_ms:.1f}fps) "
                 f"detections={n_det} classes={self._current_classes}"
             )
+
+    def _publish_fv_detections(self, header, result) -> None:
+        """Publish the frame's detections as fv_msgs/DetectionArray (what
+        fv_3d_detector reads the frame's mask with): mask_instance_id is the
+        value the detection's pixels have in the mask."""
+        if self.detections_fv_pub is None or result.boxes is None:
+            return
+        from geometry_msgs.msg import Point32
+        det_arr = DetectionArray()
+        det_arr.header = header
+        for i, box in enumerate(result.boxes):
+            d = Detection2D()
+            d.header = header
+            d.id = i
+            d.class_id = int(box.cls[0])
+            raw_label = result.names.get(d.class_id, str(d.class_id))
+            d.label = self._class_aliases.get(raw_label, raw_label)
+            d.conf_fused = float(box.conf[0])
+            d.conf_object = float(box.conf[0])
+            x1, y1, x2, y2 = box.xyxy[0].tolist()
+            d.bbox_min = Point32(x=float(x1), y=float(y1), z=0.0)
+            d.bbox_max = Point32(x=float(x2), y=float(y2), z=0.0)
+            d.mask_instance_id = i + 1
+            det_arr.detections.append(d)
+        self.detections_fv_pub.publish(det_arr)
 
     def _publish_passthrough(self, msg: Image, img_bgr: np.ndarray, start: float) -> None:
         """Publish camera image plus empty detection products when no prompt is active."""
@@ -598,6 +689,12 @@ class FvYoloeNode(Node):
         comp_msg.format = "jpeg"
         comp_msg.data = jpeg_data.tobytes()
         self.overlay_compressed_pub.publish(comp_msg)
+
+        # no detections, sent before the mask like a frame's own (see above)
+        if self.detections_fv_pub is not None:
+            det_arr = DetectionArray()
+            det_arr.header = header
+            self.detections_fv_pub.publish(det_arr)
 
         h, w = img_bgr.shape[:2]
         mask_msg = self._cv2_to_imgmsg(np.zeros((h, w), dtype=np.uint8), "mono8", header)
@@ -620,11 +717,6 @@ class FvYoloeNode(Node):
             }
         })
         self.detections_pub.publish(det_msg)
-
-        if self.detections_fv_pub is not None:
-            det_arr = DetectionArray()
-            det_arr.header = header
-            self.detections_fv_pub.publish(det_arr)
 
     # --- Image conversion (no cv_bridge) ---
     def _imgmsg_to_bgr(self, msg: Image) -> np.ndarray:
