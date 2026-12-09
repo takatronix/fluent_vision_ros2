@@ -12,10 +12,10 @@ existing profiles are unchanged):
   tag_size           homogeneous black-edge override [m]. 0.040 = the legacy
                      40 mm cube kit (ids 1-38 have no registry size). Pass 0
                      to resolve sizes per id from config/tag_registry.yaml
-                     (e.g. the 200 band container boxes = 0.060).
+                     (e.g. the 200 band container boxes = 0.036).
   quad_decimate      AprilTag quad decimation for both cameras. 2.0 is cheap;
-                     use 1.0 when tags are small in the image (60 mm tag at
-                     0.5 m on a 640x480 D405 is ~45 px).
+                     use 1.0 when tags are small in the image (36 mm tag at
+                     0.3 m on a 640x480 D405 is ~45 px).
   top_camera         start the top_camera instance (false when that camera
                      cannot see the tags, e.g. a straight-down overhead view
                      of boxes tagged on their vertical faces).

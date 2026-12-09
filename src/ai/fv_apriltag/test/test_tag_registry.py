@@ -22,9 +22,9 @@ def test_repository_registry_uses_black_edge_sizes():
     for id_range in (range(20, 53), range(110, 120)):
         for tag_id in id_range:
             assert registry.size_for(tag_id) == pytest.approx(0.120)
-    # 200 band: kitting-cell container boxes, 75 mm nominal = 60 mm black edge
+    # 200 band: kitting-cell container boxes, 45 mm nominal = 36 mm black edge
     for tag_id in range(204, 230):
-        assert registry.size_for(tag_id) == pytest.approx(0.060)
+        assert registry.size_for(tag_id) == pytest.approx(0.036)
 
 
 def test_default_resolver_uses_active_registry_mode():
